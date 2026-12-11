@@ -11,6 +11,77 @@ import ProcessQueue from '../src/services/ProcessQueue';
 
 const READY_CHECK_INTERVAL = 100; // Interval (ms) for polling integrator readiness
 
+// Fields whose user changes invalidate the address check result.
+const ADDRESS_FIELD_NAMES = [
+    'countryCode',
+    'subdivisionCode',
+    'postalCode',
+    'locality',
+    'streetFull',
+    'streetName',
+    'buildingNumber',
+    'additionalInfo'
+];
+
+/**
+ * Guards the forms of an address while initAMS is running.
+ *
+ * initAMS needs several asynchronous steps before changes to the address fields invalidate the address
+ * check status and the submit listeners are attached. Without this guard, changes made in this time are
+ * synced together with the stale address check status.
+ *
+ * The guard starts synchronously, so it covers the whole initialization: it remembers the initial
+ * values of the address fields and which of them received an input or change event. Only fields
+ * inside a form are watched.
+ *
+ * @param {Object<string, string>} fieldSelectors - Selectors of the address fields, as passed to initAMS
+ * @returns {{hasUserChanges: function(): boolean, release: function(): void}}
+ */
+const guardFormsDuringInit = (fieldSelectors) => {
+    const initialValues = new Map();
+    const changedElements = new Set();
+    const forms = new Set();
+
+    for (const [fieldName, selector] of Object.entries(fieldSelectors)) {
+        if (!ADDRESS_FIELD_NAMES.includes(fieldName) || typeof selector !== 'string' || selector.trim() === '') {
+            continue;
+        }
+
+        document.querySelectorAll(selector).forEach((element) => {
+            initialValues.set(element, element.value);
+
+            const form = element.closest('form');
+
+            if (form) {
+                forms.add(form);
+            }
+        });
+    }
+
+    const onFieldChange = (e) => {
+        if (initialValues.has(e.target)) {
+            changedElements.add(e.target);
+        }
+    };
+
+    forms.forEach((form) => {
+        form.addEventListener('input', onFieldChange, true);
+        form.addEventListener('change', onFieldChange, true);
+    });
+
+    return {
+        hasUserChanges: () => {
+            return Array.from(changedElements).some((element) => element.value !== initialValues.get(element));
+        },
+        release: () => {
+            forms.forEach((form) => {
+                form.removeEventListener('input', onFieldChange, true);
+                form.removeEventListener('change', onFieldChange, true);
+            });
+        }
+    };
+};
+
 const bindFieldsToAddressObject = (addressObject, fieldSelectors, EnderecoIntegrator) => {
     const autocompletableFields = ['postalCode', 'locality', 'streetName', 'streetFull'];
 
@@ -485,73 +556,89 @@ const EnderecoIntegrator = {
         }
 
         const integrator = window.EnderecoIntegrator;
-        // Create the object
-        const addressObject = await new EnderecoAddressObject(integrator.config);
 
-        await addressObject.waitForAllExtension();
-        addressObject.fullName = options.name;
+        // Must run before the first await, so that changes during the initialization are caught.
+        const initGuard = guardFormsDuringInit(fieldSelectors);
 
-        // Initiate change field order logic
-        if (integrator.config.ux.changeFieldsOrder &&
-            integrator.config.useAutocomplete
-        ) {
-            EnderecoIntegrator.changeFieldsOrder(fieldSelectors);
+        try {
+            // Create the object
+            const addressObject = await new EnderecoAddressObject(integrator.config);
+
+            await addressObject.waitForAllExtension();
+            addressObject.fullName = options.name;
+
+            // Initiate change field order logic
+            if (integrator.config.ux.changeFieldsOrder &&
+                integrator.config.useAutocomplete
+            ) {
+                EnderecoIntegrator.changeFieldsOrder(fieldSelectors);
+            }
+
+            // Bind all address-related fields to the address object
+            bindFieldsToAddressObject(addressObject, fieldSelectors, integrator);
+
+            await addressObject.waitUntilReady();
+            await addressObject.syncValues();
+
+            addressObject.setIntent(options.intent);
+
+            addressObject.setTargetSelector(options.targetSelector);
+
+            addressObject.setInsertPosition(options.insertPosition);
+
+            if (options.addressType) {
+                await addressObject.setAddressType(options.addressType);
+            }
+
+            if (options.beforeActivation) {
+                await options.beforeActivation(addressObject);
+            }
+
+            await addressObject.waitUntilReady();
+
+            addressObject.activate();
+
+            // Preselect a value.
+            if (!addressObject.getCountryCode() && integrator.defaultCountrySelect) {
+                await addressObject.setCountryCode(integrator.defaultCountry);
+            }
+
+            integrator.afterAMSActivation.forEach((callback) => {
+                callback(addressObject);
+            });
+
+            await addressObject.waitUntilReady();
+
+            // The field extensions only invalidate the address check result for changes after the activation.
+            // A status synced from the form no longer belongs to the address if the user changed it before.
+            if (initGuard.hasUserChanges()) {
+                addressObject.util.invalidateAddressMeta();
+                await addressObject.waitUntilReady();
+            }
+
+            if (!addressObject.util.isAddressCheckFinished()) {
+                addressObject.util.markAddressDirty();
+            }
+
+            addressObject.util.preheatCache();
+            if (addressObject.util.isReviewIntent() && addressObject.util.shouldBeChecked()) {
+                addressObject.util.checkAddress();
+            } else {
+                addressObject.util.indicateStatuscodes(
+                    addressObject.addressStatus
+                );
+            }
+
+            integrator.integratedObjects[addressObject.fullName] = addressObject;
+
+            // Connect to form
+            integrator.subscribeToSubmit(addressObject);
+
+            return addressObject;
+        } finally {
+            // Removes the listeners of the guard, also if the initialization failed.
+            initGuard.release();
         }
-
-        // Bind all address-related fields to the address object
-        bindFieldsToAddressObject(addressObject, fieldSelectors, integrator);
-
-        await addressObject.waitUntilReady();
-        await addressObject.syncValues();
-
-        addressObject.setIntent(options.intent);
-
-        addressObject.setTargetSelector(options.targetSelector);
-
-        addressObject.setInsertPosition(options.insertPosition);
-
-        if (options.addressType) {
-            await addressObject.setAddressType(options.addressType);
-        }
-
-        if (options.beforeActivation) {
-            await options.beforeActivation(addressObject);
-        }
-
-        await addressObject.waitUntilReady();
-
-        addressObject.activate();
-
-        // Preselect a value.
-        if (!addressObject.getCountryCode() && integrator.defaultCountrySelect) {
-            await addressObject.setCountryCode(integrator.defaultCountry);
-        }
-
-        integrator.afterAMSActivation.forEach((callback) => {
-            callback(addressObject);
-        });
-
-        await addressObject.waitUntilReady();
-
-        if (!addressObject.util.isAddressCheckFinished()) {
-            addressObject.util.markAddressDirty();
-        }
-
-        addressObject.util.preheatCache();
-        if (addressObject.util.isReviewIntent() && addressObject.util.shouldBeChecked()) {
-            addressObject.util.checkAddress();
-        } else {
-            addressObject.util.indicateStatuscodes(
-                addressObject.addressStatus
-            );
-        }
-
-        integrator.integratedObjects[addressObject.fullName] = addressObject;
-
-        // Connect to form
-        integrator.subscribeToSubmit(addressObject);
-
-        return addressObject;
     },
     unblockSubmitButton: (form) => {
         if (!form || !(form instanceof HTMLElement)) {
